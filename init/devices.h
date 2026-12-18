@@ -174,7 +174,10 @@ class DeviceHandler : public UeventHandler {
     std::vector<std::string> GetBlockDeviceSymlinks(const Uevent& uevent) const;
     void HandleDevice(const std::string& action, const std::string& devpath, bool block, int major,
                       int minor, const std::vector<std::string>& links) const;
-    void FixupSysPermissions(const std::string& upath, const std::string& subsystem) const;
+    void FixupSysPermissions(const std::string& upath, const std::string& subsystem,
+                             const std::string& action) const;
+    bool NeedsRelabel(const std::string& path, const std::string& action) const
+            EXCLUDES(relabel_lock_);
     void HandleAshmemUevent(const Uevent& uevent);
 
     void TrackDeviceUevent(const Uevent& uevent) EXCLUDES(device_update_lock_);
@@ -196,6 +199,12 @@ class DeviceHandler : public UeventHandler {
     std::mutex device_update_lock_;
     std::vector<TrackedUevent> tracked_uevents_ GUARDED_BY(device_update_lock_);
     std::map<std::string, std::string> bound_drivers_ GUARDED_BY(device_update_lock_);
+
+    // sysfs device directories already relabelled after coldboot, with their entry count then,
+    // so repeated "change" uevents (a battery reports one every few seconds) can skip the
+    // recursive restorecon when no attribute was added.
+    mutable std::mutex relabel_lock_;
+    mutable std::map<std::string, ssize_t> relabeled_dirs_ GUARDED_BY(relabel_lock_);
 };
 
 // Exposed for testing

@@ -16,6 +16,7 @@
 
 #include "devices.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fnmatch.h>
 #include <sys/sysmacros.h>
@@ -366,8 +367,45 @@ void DeviceHandler::TrackDeviceUevent(const Uevent& uevent) {
     tracked_uevents_.emplace_back(uevent, device);
 }
 
-void DeviceHandler::FixupSysPermissions(const std::string& upath,
-                                        const std::string& subsystem) const {
+/**
+ * Brief: counts the entries of a directory (including "." and "..").
+ * @param path the directory
+ * @return the number of entries, or -1 if it can't be opened
+ */
+static ssize_t CountDirEntries(const std::string& path) {
+    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(path.c_str()), closedir);
+    if (!dir) return -1;
+    ssize_t entries = 0;
+    while (readdir(dir.get()) != nullptr) entries++;
+    return entries;
+}
+
+/**
+ * Brief: decides whether a uevent's sysfs directory needs the recursive restorecon. Every
+ * "change" uevent used to relabel the whole directory: about 42 ms of regex matching per battery
+ * update on msm8974, several times a minute while charging, for files whose labels never change.
+ * A "change" now skips it when this directory was already relabelled and still has the same
+ * number of entries (a driver that adds attributes before its "change" changes the count). Other
+ * actions always relabel. Labels stay on sysfs nodes until they are removed, and a re-created
+ * node comes with its own "add" uevent.
+ * @param path the device directory under /sys
+ * @param action the uevent action
+ * @return true if restorecon should run
+ */
+bool DeviceHandler::NeedsRelabel(const std::string& path, const std::string& action) const {
+    const ssize_t entries = CountDirEntries(path);
+    std::lock_guard<std::mutex> lock(relabel_lock_);
+    auto it = relabeled_dirs_.find(path);
+    if (action == "change" && entries >= 0 && it != relabeled_dirs_.end() &&
+        it->second == entries) {
+        return false;
+    }
+    relabeled_dirs_[path] = entries;
+    return true;
+}
+
+void DeviceHandler::FixupSysPermissions(const std::string& upath, const std::string& subsystem,
+                                        const std::string& action) const {
     // upaths omit the "/sys" that paths in this list
     // contain, so we prepend it...
     std::string path = "/sys" + upath;
@@ -376,7 +414,7 @@ void DeviceHandler::FixupSysPermissions(const std::string& upath,
         if (s.MatchWithSubsystem(path, subsystem)) s.SetPermissions(path);
     }
 
-    if (!skip_restorecon_ && access(path.c_str(), F_OK) == 0) {
+    if (!skip_restorecon_ && access(path.c_str(), F_OK) == 0 && NeedsRelabel(path, action)) {
         LOG(VERBOSE) << "restorecon_recursive: " << path;
         if (selinux_android_restorecon(path.c_str(), SELINUX_ANDROID_RESTORECON_RECURSE) != 0) {
             PLOG(ERROR) << "selinux_android_restorecon(" << path << ") failed";
@@ -730,7 +768,10 @@ void DeviceHandler::HandleBindInternal(std::string driver_name, std::string acti
 void DeviceHandler::HandleUevent(const Uevent& uevent) {
     if (uevent.action == "add" || uevent.action == "change" || uevent.action == "bind" ||
         uevent.action == "online") {
-        FixupSysPermissions(uevent.path, uevent.subsystem);
+        FixupSysPermissions(uevent.path, uevent.subsystem, uevent.action);
+    } else if (uevent.action == "remove") {
+        std::lock_guard<std::mutex> lock(relabel_lock_);
+        relabeled_dirs_.erase("/sys" + uevent.path);
     }
 
     if (uevent.action == "bind") {
