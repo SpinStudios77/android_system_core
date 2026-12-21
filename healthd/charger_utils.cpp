@@ -17,6 +17,7 @@
 #include "charger_utils.h"
 
 #include <android-base/logging.h>
+#include <android-base/properties.h>
 #include <android/hardware/health/2.1/IHealth.h>
 #include <health/utils.h>
 #include <health2impl/Health.h>
@@ -25,7 +26,36 @@ namespace android {
 namespace hardware {
 namespace health {
 
+/**
+ * Brief: creates the charger's built-in health implementation (the same default code the stock
+ * health HAL service runs, configured by InitHealthdConfig).
+ * @return a new in-process health implementation
+ */
+static sp<V2_1::IHealth> MakeBuiltinHealth() {
+    auto config = std::make_unique<healthd_config>();
+    InitHealthdConfig(config.get());
+    return new V2_1::implementation::Health(std::move(config));
+}
+
+/**
+ * Brief: returns the health HAL service, or the built-in implementation when the device asks
+ * for it (ro.charger.use_builtin_health=true) or when no service is available.
+ *
+ * In charger mode the charger and the health HAL service start together and both wait for
+ * hwservicemanager. On msm8974 (3.4 kernel binder), when the charger's first lookup came before
+ * the HAL registered, hwservicemanager stopped receiving transactions: the charger and the HAL
+ * stayed blocked forever, nothing was drawn and the bootloader's battery picture stayed on
+ * screen. Devices whose HAL service is the stock default implementation lose nothing by using
+ * the identical built-in one, which needs no binder at all.
+ *
+ * @return the health implementation to use; never null
+ */
 sp<V2_1::IHealth> GetHealthServiceOrDefault() {
+    if (android::base::GetBoolProperty("ro.charger.use_builtin_health", false)) {
+        LOG(INFO) << "Charger uses its built-in health implementation.";
+        return MakeBuiltinHealth();
+    }
+
     // No need to use get_health_service from libhealthhalutils that
     // checks for "backup" instance provided by healthd, since
     // V2_1::implementation::Health does the same thing.
@@ -34,9 +64,7 @@ sp<V2_1::IHealth> GetHealthServiceOrDefault() {
         LOG(INFO) << "Charger uses health HAL service.";
     } else {
         LOG(WARNING) << "Charger uses system defaults.";
-        auto config = std::make_unique<healthd_config>();
-        InitHealthdConfig(config.get());
-        service = new V2_1::implementation::Health(std::move(config));
+        service = MakeBuiltinHealth();
     }
     return service;
 }
