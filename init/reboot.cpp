@@ -353,6 +353,10 @@ static void KillAllProcesses(bool force) {
     WriteStringToFile(force ? "i" : "e", PROC_SYSRQ);
 }
 
+// Processes that were killed need a moment to die and to give back their files, above all daemons with
+// several threads. Without this a single one that ignores SIGTERM keeps /data from being unmounted.
+static constexpr auto kKilledProcessesTimeout = 500ms;
+
 static UmountStat UmountPartitions(std::chrono::milliseconds timeout, bool ota_update_in_progress) {
     // If we have no time left, kill them all as fast as possible by sending SIGKILL. Otherwise
     // SIGTERM so that they can gracefully exit.
@@ -393,8 +397,17 @@ static UmountStat UmountPartitions(std::chrono::milliseconds timeout, bool ota_u
             return UMOUNT_STAT_SUCCESS;
         }
 
-        if (stat == UMOUNT_STAT_NOT_AVAILABLE || immediate) {
+        if (stat == UMOUNT_STAT_NOT_AVAILABLE) {
             return UMOUNT_STAT_ERROR;
+        }
+
+        if (immediate) {
+            if (t.duration() > kKilledProcessesTimeout) {
+                return UMOUNT_STAT_ERROR;
+            }
+            std::this_thread::sleep_for(20ms);
+            ReapAnyOutstandingChildren();
+            continue;
         }
 
         if ((timeout < t.duration())) {  // try umount at least once
