@@ -32,7 +32,9 @@
 #include <string>
 #include <vector>
 
+#include <android-base/file.h>
 #include <android-base/logging.h>
+#include <android-base/strings.h>
 
 namespace android {
 namespace init {
@@ -194,8 +196,40 @@ bool Keychords::GeteventEnable(int fd) {
     return true;
 }
 
+/**
+ * Says whether an input device has any of the keys that a keychord needs.
+ *
+ * Reads the list of its keys from sysfs, so that devices without them don't have to be opened for
+ * the question. Opening one powers it up: with touchscreen and digitizer that took two seconds of
+ * each start on a Galaxy Note 3.
+ *
+ * @param device path of the device, /dev/input/eventN
+ * @return false if it has none of them, true if it has one or if the list can't be read
+ */
+bool Keychords::HasKeychordKeys(const std::string& device) {
+    std::string list;
+    if (!android::base::ReadFileToString("/sys/class/input/" + android::base::Basename(device) +
+                                                 "/device/capabilities/key",
+                                         &list)) {
+        return true;
+    }
+    // Hexadecimal words of the size of a long, the one with the lowest keys comes last.
+    const auto words = android::base::Tokenize(android::base::Trim(list), " ");
+    constexpr int kBitsPerWord = sizeof(unsigned long) * 8;
+    for (const auto& [keycodes, entry] : entries_) {
+        for (const auto& code : keycodes) {
+            const size_t index = code / kBitsPerWord;
+            if (index >= words.size()) continue;
+            const auto word = strtoul(words[words.size() - 1 - index].c_str(), nullptr, 16);
+            if (word & (1UL << (code % kBitsPerWord))) return true;
+        }
+    }
+    return false;
+}
+
 void Keychords::GeteventOpenDevice(const std::string& device) {
     if (registration_.count(device)) return;
+    if (!HasKeychordKeys(device)) return;
     auto fd = TEMP_FAILURE_RETRY(::open(device.c_str(), O_RDONLY | O_CLOEXEC));
     if (fd == -1) {
         PLOG(ERROR) << "Can not open " << device;

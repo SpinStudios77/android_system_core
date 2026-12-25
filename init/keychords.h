@@ -76,6 +76,7 @@ class Keychords {
     void LambdaHandler(int fd);
     void InotifyHandler();
 
+    bool HasKeychordKeys(const std::string& device);
     bool GeteventEnable(int fd);
     void GeteventOpenDevice(const std::string& device);
     void GeteventOpenDevice();
