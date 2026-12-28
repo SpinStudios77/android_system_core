@@ -78,7 +78,18 @@ static void atrace_seq_number_changed(uint32_t prev_seq_no, uint32_t seq_no);
 
 void atrace_init() {
 #if defined(__BIONIC__)
+#if defined(__arm__)
+    // The serial is the first word of a prop_info. No ordering is needed: if it
+    // changed, atrace_seq_number_changed() reads the property in the usual way.
+    // The barrier of __system_property_serial() would be executed at each trace
+    // point, hundreds of times per frame, and take most of its time while
+    // nothing is traced.
+    uint32_t seq_no = atomic_load_explicit(
+            reinterpret_cast<const _Atomic(uint32_t)*>(atrace_property_info),
+            memory_order_relaxed);
+#else
     uint32_t seq_no = __system_property_serial(atrace_property_info);  // Acquire semantics.
+#endif
 #else
     uint32_t seq_no = 0;
 #endif
